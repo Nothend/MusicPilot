@@ -39,6 +39,7 @@ logger = logging.getLogger(__name__)
 LOSSLESS_EXT = {".flac": 0, ".ape": 1, ".wv": 2}          # 值越小越优先
 LOSSY_EXT = {".mp3", ".aac", ".ogg", ".opus", ".wma", ".m4a", ".wav"}
 FALLBACK_KINDS = ("not_found", "only_mp3", "no_copyright")
+MAX_FIND_WORDS = 4             # 手动搜索最多取前几个词（每个词单独搜一遍）
 MAX_DURATION_DIFF = 20.0        # 下载后文件时长与推荐时长相差超过这么多秒（且超过 10%）就当成别的版本
 
 _TRACKNO = re.compile(r"^\s*\(?\d{1,3}\)?\s*[.\-_、)\s]\s*")
@@ -219,6 +220,60 @@ class OpenListAdapter:
                 return res
             last_err = res.error
         return AdapterResult(False, error=last_err or "候选都不是想要的版本", error_kind="not_found", tried=tried)
+
+    # ------------------------------------------------------------ 手动点播（pan_manual.py 用）
+    def find(self, keyword: str, limit: int = 10) -> List[Dict[str, Any]]:
+        """按关键词在网盘音乐目录里找无损文件（不做歌手/歌名匹配，由人来挑）：
+        [{path, name, size, ext, artist, title, album}]，无损优先、大文件优先；artist/title 是从文件名猜的第一种读法。
+
+        真机上量过：OpenList 搜单个词又快又准（0.3~2 秒），搜多个词（空格分隔）要 45~90 秒还会拆字乱配
+        （搜「周杰伦 七里香」第一条是「周蕙 - 预言」）。所以：每个词**单独**搜（最多前 4 个词，每个词用 原文/简体/繁体），
+        合并后只留「文件路径同时包含所有词」的（繁简、大小写统一后比较）。"""
+        tokens = keyword.split()[:MAX_FIND_WORDS]
+        if not tokens:
+            return []
+        seen, hits = set(), []
+        prefix = self.music_dir.rstrip("/") + "/"
+        for tok in tokens:
+            for q in script_variants(tok):
+                for it in self.client.search(self.music_dir, q):
+                    ext = Path(it["name"]).suffix.lower()
+                    if it["path"] in seen or ext not in LOSSLESS_EXT or not it["path"].startswith(prefix):
+                        continue
+                    seen.add(it["path"])
+                    hits.append(dict(it, ext=ext))
+                self._sleep(self.request_delay)
+        fold = lambda t: simplify(t).lower()
+        want = [fold(t) for t in tokens]
+        hits = [f for f in hits if all(w in fold(f["path"]) for w in want)]
+        # 文件名本身就含所有词的排前面（专辑文件夹叫「七里香」时，同专辑别的歌路径里也凑得齐两个词，但不是要找的）
+        hits.sort(key=lambda f: (not all(w in fold(f["name"]) for w in want), LOSSLESS_EXT[f["ext"]], -f["size"]))
+        out = []
+        for f in hits[:limit]:
+            names = parse_names(f["path"])
+            artist, title = names[0] if names else ("", Path(f["name"]).stem)
+            out.append(dict(f, artist=artist, title=title, album=Path(f["path"]).parent.name))
+        return out
+
+    def download_file(self, path: str, artist: str, title: str, output_dir, *, album: str = "",
+                      artists: Optional[List[str]] = None) -> AdapterResult:
+        """下载用户选定的那一个网盘文件（不再搜索/选歌），校验后同样放进 `<目录>/.review/` 等人工审核。"""
+        out_dir = Path(output_dir)
+        ext = Path(path).suffix.lower()
+        staging = out_dir / STAGING_DIRNAME
+        try:
+            staging.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            return AdapterResult(False, error=f"无法创建暂存目录: {e}", error_kind="download")
+        staged = staging / (safe_component(f"{simplify(artist)} - {simplify(title)}") + ext)
+        self._unlink(staged)
+        try:
+            self.client.download(path, staged)
+        except OpenListError as e:
+            self._unlink(staged)
+            return AdapterResult(False, error=str(e), error_kind="download", tried=1)
+        target = Target(artist=artist, title=title, artists=list(artists or []), duration_s=None)
+        return self._finish(staged, out_dir, target, artist, title, album, list(artists or []), None, ext, 1, "")
 
     # ------------------------------------------------------------ 内部
     def _search(self, target: Target) -> List[Dict[str, Any]]:

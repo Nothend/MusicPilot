@@ -327,7 +327,20 @@ def _v13(conn: sqlite3.Connection) -> None:
         PRIMARY KEY (track_id, nd_song_id))""")
 
 
-MIGRATIONS: List[Callable[[sqlite3.Connection], None]] = [_v1, _v2, _v3, _v4, _v5, _v6, _v7, _v8, _v9, _v10, _v11, _v12, _v13]
+def _v14(conn: sqlite3.Connection) -> None:
+    """v14：手动网盘下载任务（pan_manual.py，给 MCP/Agent 用）——与推荐联动的条目表无关。
+    state：downloading → review（等人工审核）→ done / rejected；失败为 failed。"""
+    conn.execute("""CREATE TABLE IF NOT EXISTS pan_tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        state TEXT NOT NULL CHECK (state IN ('downloading','review','done','rejected','failed')),
+        artist TEXT NOT NULL, title TEXT NOT NULL, album TEXT NOT NULL DEFAULT '',
+        held_path TEXT NOT NULL DEFAULT '', cover_path TEXT NOT NULL DEFAULT '',
+        data_json TEXT NOT NULL DEFAULT '{}',
+        message TEXT NOT NULL DEFAULT '', final_name TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+
+
+MIGRATIONS: List[Callable[[sqlite3.Connection], None]] = [_v1, _v2, _v3, _v4, _v5, _v6, _v7, _v8, _v9, _v10, _v11, _v12, _v13, _v14]
 
 
 class DatabaseVersionError(RuntimeError):

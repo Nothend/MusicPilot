@@ -6,6 +6,8 @@
 """
 
 import re
+
+import requests
 import hashlib
 import secrets
 import logging
@@ -95,6 +97,28 @@ class NavidromeChecker(LibraryChecker):
             if in_artist in nav_artist_lower or any(seg in in_artist for seg in nav_split):
                 return True
         return False
+
+    def search_songs(self, query: str, limit: int = 10) -> List[dict]:
+        """按关键词检索库里的歌（给 MCP/Agent 回答「我有没有这首歌」用）。只返回 标题/歌手/专辑/年份/格式，
+        不带服务器路径。连不上或认证失败抛 APIException（调用方转成 502），不能当成「没有」。"""
+        from http_client import APIException
+        if not self.base_url or not self.username or not self.password:
+            raise APIException("Navidrome 地址或账号未配置")
+        params = self._auth_params()
+        params.update({"query": query.strip(), "songCount": limit, "artistCount": 0, "albumCount": 0})
+        try:
+            resp = SESSION.get(f"{self.base_url}/rest/search3", params=params, timeout=15)
+            resp.raise_for_status()
+            sub = resp.json()["subsonic-response"]
+        except (requests.RequestException, ValueError, KeyError):
+            raise APIException("无法访问 Navidrome（地址不通或返回异常）") from None     # 不带原异常：里面有地址与 token
+        if sub.get("status") != "ok":
+            raise APIException(f"Navidrome 返回错误：{(sub.get('error') or {}).get('message', '用户名或密码错误')}")
+        songs = (sub.get("searchResult3") or {}).get("song") or []
+        if not isinstance(songs, list):
+            songs = [songs]
+        return [{"title": x.get("title", ""), "artist": x.get("artist", ""), "album": x.get("album", ""),
+                 "year": x.get("year"), "format": self._get_file_type(x)} for x in songs]
 
     def exists(self, title: str, artists: List[str], album: str = "") -> bool:
         """歌曲名完全相等 + 歌手匹配；命中若为 MP3 则跳过继续找，找到非 MP3 即 True。"""

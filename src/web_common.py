@@ -17,7 +17,8 @@ from web_platform import WebPlatform
 
 logger = logging.getLogger(__name__)
 
-SOURCE_TYPES = ("daily", "today", "playlist", "album")
+SOURCE_TYPES = ("daily", "today", "playlist", "album", "songs")
+MAX_SONG_IDS = 20            # 单曲来源一次最多几首（给 MCP/Agent 用，不是批量下载入口）
 NON_VIP_QUALITY = "exhigh"   # 非 VIP 账号最高只能拿到 MP3（极高 320k）
 MAX_DIR_DEPTH = 3
 
@@ -114,7 +115,27 @@ def normalize_source(source: Dict[str, Any]) -> Dict[str, Any]:
         if not sid:
             raise ValueError("请填写有效的歌单/专辑 ID 或链接")
         out["id"] = sid
+    elif stype == "songs":
+        out["ids"] = parse_song_ids(source.get("ids"))
     return out
+
+
+def parse_song_ids(raw: Any) -> List[int]:
+    """单曲来源的歌曲 ID 列表：正整数（或纯数字字符串），去重保序，1~MAX_SONG_IDS 个。"""
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("请至少提供一个歌曲 ID")
+    ids: List[int] = []
+    for v in raw:
+        if isinstance(v, bool) or not (isinstance(v, int) or (isinstance(v, str) and v.isdigit())):
+            raise ValueError("歌曲 ID 必须是正整数")
+        n = int(v)
+        if n <= 0:
+            raise ValueError("歌曲 ID 必须是正整数")
+        if n not in ids:
+            ids.append(n)
+    if len(ids) > MAX_SONG_IDS:
+        raise ValueError(f"单次最多 {MAX_SONG_IDS} 首")
+    return ids
 
 
 def source_label(source: Dict[str, Any]) -> str:
@@ -125,6 +146,7 @@ def source_label(source: Dict[str, Any]) -> str:
         "today": "今日日期歌单",
         "playlist": f"歌单 {source.get('id')}",
         "album": f"专辑 {source.get('id')}",
+        "songs": f"单曲 {len(source.get('ids') or [])} 首",
     }[source["type"]]
 
 
@@ -144,6 +166,15 @@ def fetch_tracks(wn: WebPlatform, source: Dict[str, Any], uid: Optional[int]) ->
         detail = wn.api.get_playlist_detail(source["id"], wn.cookies)
         return {"name": detail.get("name") or str(source["id"]),
                 "tracks": detail.get("tracks", []), "missing": False}
+    if stype == "songs":
+        tracks = []
+        for sid in source["ids"]:
+            for song in wn.api.get_song_detail(sid, wn.cookies).get("songs") or []:
+                al = song.get("al") or {}       # 个别下架歌缺 ar/al：按空处理，字段形状与歌单 tracks 一致
+                tracks.append({"id": song.get("id"), "name": song.get("name"),
+                               "artists": [a.get("name", "") for a in song.get("ar") or []],
+                               "album": al.get("name", ""), "picUrl": al.get("picUrl", "")})
+        return {"name": source.get("name") or "单曲", "tracks": tracks, "missing": False}
     detail = wn.api.get_album_detail(source["id"], wn.cookies)
     return {"name": detail.get("name") or str(source["id"]),
             "tracks": detail.get("songs", []), "missing": False}

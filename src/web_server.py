@@ -23,13 +23,16 @@ import segno
 import lb_checks
 import lb_manual
 import mb_client
+import pan_manual
+import platform_search
 import lb_queries
 import lb_repo
 import lb_settings
 from http_client import APIException
 from logger import setup_logger
 from models import QualityLevel
-from web_common import (base_download_dir, download_account_of, effective_bark_api, effective_library,
+from library import NavidromeChecker
+from web_common import (base_download_dir, build_library_checker, download_account_of, effective_bark_api, effective_library,
                         effective_quality, effective_request_delay, fetch_tracks, host_download_dir,
                         list_subdirs, merge_library, normalize_source,
                         parse_account_paste, resolve_subdir, test_library)
@@ -69,6 +72,9 @@ class App:
                             request_delay=lambda: effective_request_delay(self.store.get()["settings"]))
         self.jobs.library_settings = self._library_settings
         self.scheduler = Scheduler(self.store, self.jobs)
+        self.pan = pan_manual.PanManager(self.store.db, self.base_dir, self._pan_adapter)   # 手动网盘下载（给 MCP 用）
+        self.pan.library_checker_factory = self._pan_library_checker
+        self.pan.recover()
         self.lb_scheduler = LbScheduler(self.lb, self.kv)      # 推荐联动的定时器（总开关关闭时什么都不触发）
         self._qr: Dict[str, float] = {}
         self._qr_purpose: Dict[str, str] = {}   # 二维码 key -> "login"(默认) | "borrow"(添加借用账号)
@@ -243,6 +249,45 @@ class App:
         return {"name": fetched["name"], "missing": fetched["missing"], "tracks": [
             {"id": t["id"], "name": t["name"], "artists": t.get("artists") or [], "album": t.get("album", "")}
             for t in fetched["tracks"]]}
+
+    def search(self, keyword: str, limit: int) -> Dict[str, Any]:
+        """按关键词搜索单曲（给 MCP/Agent 用）。只返回候选信息，绝不带 cookie；被限流时抛 SearchRateLimited。"""
+        keyword = (keyword or "").strip()
+        if not keyword:
+            raise ValueError("请提供搜索关键词 q")
+        wn = self.wn()
+        cands = platform_search.search_songs(wn.cookies, keyword, limit)
+        return {"results": [{"id": c.id, "name": c.name, "artists": c.artists, "album": c.album,
+                             "duration_s": c.duration_s, "fee": c.fee, "vip": c.fee == 1, "alias": c.alias}
+                            for c in cands]}
+
+    def _pan_library_checker(self):
+        """手动网盘下载前的库判重：用页面里配置的音乐库（联动开启时用联动里的 Navidrome）；没配置返回 None。"""
+        return build_library_checker(self._library_settings(self.store.get()["settings"]))
+
+    def library_search(self, keyword: str, limit: int) -> Dict[str, Any]:
+        """在已配置的 Navidrome 里搜歌（回答「我有没有这首歌」）。没配置 / 不是 Navidrome 给出明确原因，不当成「没有」。"""
+        keyword = (keyword or "").strip()
+        if not keyword:
+            raise ValueError("请提供搜索关键词 q")
+        lib = effective_library(self._library_settings(self.store.get()["settings"]))
+        if not self.store.get()["settings"].get("use_library", True) or lib["type"] == "none":
+            raise ValueError("MusicPilot 没有配置音乐库（Navidrome），无法检索；下载的歌会直接保存到下载目录")
+        if lib["type"] != "navidrome":
+            raise ValueError(f"当前音乐库类型是 {lib['type']}，暂不支持检索（只支持 Navidrome）")
+        n = lib["navidrome"]
+        return {"results": NavidromeChecker(n["host"], n["user"], n["password"]).search_songs(keyword, limit)}
+
+    def _pan_adapter(self):
+        """按「下载渠道 → 网盘补充」里的设置建网盘适配器；没启用就抛 ValueError（原话给用户看）。"""
+        from meta_sources import ExternalMeta
+        from openlist_channel import OpenListAdapter
+        from openlist_client import OpenListClient
+        ol = lb_settings.load(self.kv.get(lb_settings.SETTINGS_KEY))["openlist"]
+        if not (ol["enabled"] and ol["url"] and ol["music_dir"]):
+            raise ValueError("网盘渠道未启用：请先在 MusicPilot 设置的「下载渠道 → 网盘补充」里启用并填写")
+        return OpenListAdapter(OpenListClient(ol["url"], ol["username"], ol["password"]), ol["music_dir"],
+                               external=ExternalMeta())
 
     def playlists(self) -> Dict[str, Any]:
         wn = self.wn()
@@ -502,6 +547,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e), "busy": True, "running": e.running}, 409)
         except ValueError as e:
             self._json({"error": str(e)}, 400)
+        except platform_search.SearchRateLimited as e:     # 搜索被限流：让调用方稍后再试，不能当成「没有结果」
+            self._json({"error": str(e), "rate_limited": True}, 429)
         except APIException as e:  # 音乐平台接口返回错误（如 ID 不存在/风控），属上游问题
             self._json({"error": str(e)}, 502)
         except Exception as e:
@@ -514,6 +561,17 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self._dispatch("POST")
 
+
+    @staticmethod
+    def _pan(fn):
+        """手动网盘接口的错误映射：找不到 → 404；网盘（OpenList）出错 → 502（属上游问题）。"""
+        from openlist_client import OpenListError
+        try:
+            return fn()
+        except LookupError as e:
+            raise ApiError(404, str(e))
+        except OpenListError as e:
+            raise APIException(str(e))
 
     # ---- 路由
     def _route(self, method: str, path: str, query: Dict[str, Any]) -> Any:
@@ -542,6 +600,32 @@ class Handler(BaseHTTPRequestHandler):
                 return job
             if path == "/api/schedules":
                 return {"schedules": app.scheduler.list()}
+            if path == "/api/search":
+                try:
+                    limit = max(1, min(20, int(q("limit") or 10)))
+                except ValueError:
+                    limit = 10
+                return app.search(q("q"), limit)
+            if path == "/api/library/search":
+                try:
+                    limit = max(1, min(30, int(q("limit") or 10)))
+                except ValueError:
+                    limit = 10
+                return app.library_search(q("q"), limit)
+            if path == "/api/pan/search":
+                try:
+                    limit = max(1, min(20, int(q("limit") or 10)))
+                except ValueError:
+                    limit = 10
+                return self._pan(lambda: {"results": app.pan.search(q("q"), limit)})
+            if path == "/api/pan/task":
+                return self._pan(lambda: app.pan.get(q("id")))
+            if path == "/api/pan/tasks":
+                try:
+                    limit = max(1, min(50, int(q("limit") or 10)))
+                except ValueError:
+                    limit = 10
+                return {"tasks": app.pan.list(limit)}
             if path == "/api/playlists":
                 return app.playlists()
             if path == "/api/dirs":
@@ -614,6 +698,12 @@ class Handler(BaseHTTPRequestHandler):
             if not app.store.get().get("account"):
                 raise PermissionError("尚未登录，请先扫码登录")
             return app.jobs.submit(body.get("source"), body.get("subdir", ""), track_ids=ids)
+        if path == "/api/pan/download":
+            return self._pan(lambda: app.pan.start(str(body.get("candidate_id") or ""), str(body.get("artist") or ""),
+                                                   str(body.get("title") or ""), str(body.get("album") or ""),
+                                                   force=bool(body.get("force"))))
+        if path == "/api/pan/review":
+            return self._pan(lambda: app.pan.review(str(body.get("id") or ""), body.get("choice")))
         if path == "/api/job/cancel":
             return {"ok": app.jobs.cancel(str(body.get("id", "")))}
         if path == "/api/mkdir":

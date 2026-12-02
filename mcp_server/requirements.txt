@@ -1,0 +1,3 @@
+mcp>=2.3,<3        # 2.x：FastMCP 已改名 MCPServer（本项目按 2.x API 写）
+uvicorn>=0.30
+requests>=2.31
