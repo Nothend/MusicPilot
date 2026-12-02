@@ -16,6 +16,7 @@
 | **每天的「每日推荐」** | 把喜欢的歌加进一个以当天日期命名的歌单（如 `20261121`） | 程序定时扫描这个歌单，只下载你库里还没有的新歌 |
 | **下载某个歌单 / 专辑** | 在网页里粘贴歌单或专辑链接 | 先预览，再全部下载或勾选部分 |
 | **听「别人」推荐的新歌** *(可选)* | 接入 [ListenBrainz](https://listenbrainz.org) 与 Navidrome | 自动把它给你生成的推荐歌曲下载到「试听库」，你喜欢的点个红心，就自动移进正式音乐库，不喜欢的 7 天后自动清理 |
+| **让 AI 助手帮你找歌、下歌** *(可选)* | 部署自带的 [MCP 服务](#mcp给-ai-agent-用的接口) | 在聊天里对 AI Agent 说「帮我找周杰伦的七里香」，它搜索、列候选、你选、它下载，网盘文件还会先给你审标签 |
 
 主要特点：
 
@@ -24,6 +25,7 @@
 - 🔁 **不重复下载**：能和 Navidrome / music-tag-web 比对，库里已有的直接跳过。
 - 🛡️ **安全**：文件先写临时文件、校验完整才改名，不会留下半截文件；推荐联动只往正式音乐库里**新增**文件，绝不覆盖、不删除。
 - 📱 **手机友好**：页面适配手机，下载完成可用 [Bark](https://github.com/Finb/Bark) 推送到手机（可选）。
+- 🤖 **AI 就绪**：自带 MCP 服务（`mcp_server/`），AI Agent 可以直接搜索、下载、审核网盘文件，见 [MCP 章节](#mcp给-ai-agent-用的接口)。
 
 > 它**不是**批量下载工具：设计目标是「日常增量更新」（每天 30 首左右），请合理使用。
 
@@ -63,6 +65,34 @@ docker compose up -d
 **4. 想每天自动下载？** 到「推荐 → 手动下载… → 定时任务」添加一个定时任务（例如「每日推荐」每天 21:00）。
 
 > 💡 **强烈建议设置 `WEB_PASSWORD`**：网页里能操作你的音乐平台登录凭证。不要把 5119 端口直接暴露到公网。
+
+---
+
+## MCP：给 AI Agent 用的接口
+
+MusicPilot 自带一个 **MCP（Model Context Protocol）服务**，让 AI Agent（Claude 等支持 MCP 的助手）用对话替你完成找歌、下载、审核：
+
+> 「帮我找周杰伦的七里香」→ Agent 搜索（网易云优先，平台完全没有才搜网盘）→ 列出编号候选 → **你选一个** → 下载入库。
+> 网盘来源的文件标签不可信（常带广告/网址），**不会直接入库**：先下到待审核区，Agent 把「原标签 vs 推荐标签」摆给你，你确认后才移入音乐库。
+
+**8 个工具**：`search_music`（auto/platform/pan 三种来源）、`download_music`、`download_pan_music`、`get_download_task`、`list_download_tasks`、`cancel_download_task`、`review_pan_download`、`search_library`。只走 MusicPilot 的 HTTP API，不暴露登录、设置等管理接口；库里已有的歌自动跳过。
+
+**部署（3 步，需要 Python 3.10+，可与 MusicPilot 同机或分机）**：
+
+```bash
+cd mcp_server
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+# 环境变量：MUSICPILOT_URL / MUSICPILOT_USER / MUSICPILOT_PASSWORD（网页的 Basic 认证）
+#          MUSICPILOT_MCP_TOKEN（自定一个强 token） MCP_HOST / MCP_PORT / MCP_ALLOWED_HOSTS
+.venv/bin/python server.py     # streamable HTTP，路径 /mcp
+```
+
+长期运行建议用 systemd（模板 `mcp_server/musicpilot-mcp.service`，凭据放权限 600 的 env 文件注入，别写进单元文件）。
+Agent 侧配置：URL `http://<MCP主机>:8765/mcp`，请求头 `Authorization: Bearer <token>`。
+
+> ⚠️ MCP 端口和 5119 一样**不要暴露公网**：拿到 token 就能替你下载。建议只绑内网地址并设置 `MCP_ALLOWED_HOSTS` 白名单。
+
+完整说明（环境变量、鉴权、测试、边界）见 **[mcp_server/README.md](mcp_server/README.md)**。
 
 ---
 
@@ -140,6 +170,7 @@ docker compose up -d       # 用新镜像重建容器
 | 文档 | 内容 |
 |---|---|
 | [Web 控制台详解](docs/web-console.md) | 所有页面功能、环境变量、借用账号 |
+| [MCP 服务详解](mcp_server/README.md) | 给 AI Agent 用的接口：8 个工具、部署、鉴权、测试 |
 | [推荐联动详解](docs/recommendation.md) | ListenBrainz 联动的前置条件、配置、工作方式、常见问题 |
 | [维护者指南](docs/maintainers.md) | 打包、发布 Docker Hub、开发与测试 |
 
