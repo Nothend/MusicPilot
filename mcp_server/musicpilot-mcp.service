@@ -1,0 +1,29 @@
+# 模板：按实际部署修改路径与地址后安装。
+#   cp musicpilot-mcp.service /etc/systemd/system/ && systemctl daemon-reload && systemctl enable --now musicpilot-mcp
+# 凭据放权限 600 的环境文件（EnvironmentFile 注入），不要写进本文件或提交到仓库。
+[Unit]
+Description=MusicPilot MCP server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/MusicPilot/mcp_server
+EnvironmentFile=/path/to/musicpilot-mcp.env
+Environment=MCP_PORT=8765
+# 建议只监听内网网卡地址（示例 192.168.1.10），不要绑 0.0.0.0 暴露到公网/VPN 网卡
+Environment=MCP_HOST=192.168.1.10
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+# dns-rebinding 防护：列出 Agent 实际访问用的 host:port（逗号分隔）
+Environment=MCP_ALLOWED_HOSTS=192.168.1.10:8765,127.0.0.1:8765
+ExecStart=/path/to/MusicPilot/mcp_server/.venv/bin/python /path/to/MusicPilot/mcp_server/server.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
