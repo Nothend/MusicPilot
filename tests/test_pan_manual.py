@@ -365,6 +365,39 @@ def test_find_name_match_beats_a_bigger_file_but_lossless_preference_still_order
     assert [x["ext"] for x in ad.find("周杰伦 七里香", 5)] == [".flac", ".ape"]
 
 
+def test_find_searches_all_variants_concurrently(tmp_path):
+    """全部（词×繁简变体）搜索必须同时在飞：串行实现会让屏障饿死超时。
+    真机冷查询一次 30~120 秒，串行会把耗时叠加；并行后总耗时≈最慢一次。"""
+    n = len(oc.script_variants("周杰伦")) + len(oc.script_variants("七里香"))
+    barrier = threading.Barrier(n, timeout=10)
+
+    class ParClient:
+        def search(self, parent, keywords, per_page=100):
+            barrier.wait()                      # n 路搜索都进来了才放行 → 证明并发
+            hit = [SONG] if keywords in ("周杰伦", "周杰倫", "七里香") else []
+            return [{"path": p, "name": p.rsplit("/", 1)[1], "size": 30_000_000} for p in hit]
+
+    ad = oc.OpenListAdapter(ParClient(), "/音乐", sleep=lambda x: None)
+    assert [x["path"] for x in ad.find("周杰伦 七里香", 10)] == [SONG]
+
+
+def test_find_parallel_merge_keeps_serial_order(tmp_path):
+    """并行结果按（词,变体）提交顺序合并：同档文件里先被搜到的排前面，输出与串行版完全一致。
+    第一个变体故意慢一点：若按完成顺序（as_completed）合并，pb 会跑到 pa 前面。"""
+    import time
+    pa, pb = "/音乐/a/周杰伦 - 七里香.flac", "/音乐/b/周杰倫 - 七里香.flac"
+
+    class C:
+        def search(self, parent, keywords, per_page=100):
+            if keywords == "周杰伦":
+                time.sleep(0.05)
+            return [{"path": p, "name": p.rsplit("/", 1)[1], "size": 30_000_000}
+                    for p in (pa, pb) if keywords.lower() in p.lower()]
+
+    ad = oc.OpenListAdapter(C(), "/音乐", sleep=lambda x: None)
+    assert [x["path"] for x in ad.find("周杰伦 七里香", 10)] == [pa, pb]
+
+
 def test_http_download_skips_when_in_library_and_force_overrides(srv):
     class Has:
         def exists(self, t, a, al=""):

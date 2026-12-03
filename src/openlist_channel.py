@@ -18,6 +18,7 @@
 import logging
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -40,6 +41,7 @@ LOSSLESS_EXT = {".flac": 0, ".ape": 1, ".wv": 2}          # 值越小越优先
 LOSSY_EXT = {".mp3", ".aac", ".ogg", ".opus", ".wma", ".m4a", ".wav"}
 FALLBACK_KINDS = ("not_found", "only_mp3", "no_copyright")
 MAX_FIND_WORDS = 4             # 手动搜索最多取前几个词（每个词单独搜一遍）
+MAX_FIND_WORKERS = 4           # 手动搜索的并发上限（词×繁简变体 一起搜，别把 OpenList 打爆）
 MAX_DURATION_DIFF = 20.0        # 下载后文件时长与推荐时长相差超过这么多秒（且超过 10%）就当成别的版本
 
 _TRACKNO = re.compile(r"^\s*\(?\d{1,3}\)?\s*[.\-_、)\s]\s*")
@@ -226,23 +228,36 @@ class OpenListAdapter:
         """按关键词在网盘音乐目录里找无损文件（不做歌手/歌名匹配，由人来挑）：
         [{path, name, size, ext, artist, title, album}]，无损优先、大文件优先；artist/title 是从文件名猜的第一种读法。
 
-        真机上量过：OpenList 搜单个词又快又准（0.3~2 秒），搜多个词（空格分隔）要 45~90 秒还会拆字乱配
+        真机上量过：OpenList 搜单个词又快又准（热缓存 0.03~2 秒），搜多个词（空格分隔）要 45~90 秒还会拆字乱配
         （搜「周杰伦 七里香」第一条是「周蕙 - 预言」）。所以：每个词**单独**搜（最多前 4 个词，每个词用 原文/简体/繁体），
-        合并后只留「文件路径同时包含所有词」的（繁简、大小写统一后比较）。"""
+        合并后只留「文件路径同时包含所有词」的（繁简、大小写统一后比较）。
+
+        2026-12-03 又量过：慢的主因是 Meilisearch 冷缓存（索引页不在内存时一次查询要 30~120 秒，热了只要毫秒级），
+        串行逐词逐变体搜会把冷查询的耗时叠加。所以全部（词×变体）**并行**搜（上限 MAX_FIND_WORKERS），
+        总耗时≈最慢的一次而不是各次之和；结果按提交顺序合并，输出与串行版完全一致。"""
         tokens = keyword.split()[:MAX_FIND_WORDS]
         if not tokens:
             return []
-        seen, hits = set(), []
         prefix = self.music_dir.rstrip("/") + "/"
-        for tok in tokens:
-            for q in script_variants(tok):
-                for it in self.client.search(self.music_dir, q):
-                    ext = Path(it["name"]).suffix.lower()
-                    if it["path"] in seen or ext not in LOSSLESS_EXT or not it["path"].startswith(prefix):
-                        continue
-                    seen.add(it["path"])
-                    hits.append(dict(it, ext=ext))
-                self._sleep(self.request_delay)
+        tasks = [q for tok in tokens for q in script_variants(tok)]
+
+        def run(q):
+            self._sleep(self.request_delay)
+            return self.client.search(self.music_dir, q)
+
+        if len(tasks) == 1:
+            batches = [run(tasks[0])]
+        else:
+            with ThreadPoolExecutor(max_workers=min(MAX_FIND_WORKERS, len(tasks))) as ex:
+                batches = list(ex.map(run, tasks))     # map 保序 → 合并顺序与串行版一致
+        seen, hits = set(), []
+        for batch in batches:
+            for it in batch:
+                ext = Path(it["name"]).suffix.lower()
+                if it["path"] in seen or ext not in LOSSLESS_EXT or not it["path"].startswith(prefix):
+                    continue
+                seen.add(it["path"])
+                hits.append(dict(it, ext=ext))
         fold = lambda t: simplify(t).lower()
         want = [fold(t) for t in tokens]
         hits = [f for f in hits if all(w in fold(f["path"]) for w in want)]

@@ -116,6 +116,45 @@ def test_client_relogs_in_once_when_the_token_expires(client_for):
     assert c.search("/音乐", "a") and s.logins == 2
 
 
+def test_client_concurrent_searches_log_in_once(client_for):
+    """并发搜索（find 的并行繁简变体）不能触发多次登录：登录有锁；放慢登录放大竞态窗口。"""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    c, s = client_for({"/音乐/周杰伦/周杰伦 - 七里香.flac": b"x"})
+    orig = s.request
+
+    def slow_login(method, url, json=None, headers=None, timeout=None):
+        if url.endswith("/api/auth/login"):
+            time.sleep(0.05)
+        return orig(method, url, json=json, headers=headers, timeout=timeout)
+
+    s.request = slow_login
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        rs = list(ex.map(lambda q: c.search("/音乐", q), ["周杰伦"] * 6))
+    assert s.logins == 1 and all(len(r) == 1 for r in rs)
+
+
+def test_client_concurrent_token_expiry_relogins_once(client_for):
+    """6 个并发请求都拿旧 token 撞 401 时，只有一个线程重新登录（锁内双检：token 已被换掉就不再登录）。
+    放慢 401 应答与登录：保证所有线程都已带着旧 token 出发，第一个线程才换完 token。"""
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    c, s = client_for({"/音乐/周杰伦/周杰伦 - 七里香.flac": b"x"})
+    c.login()
+    c._token = "stale"
+    orig = s.request
+
+    def slow(method, url, json=None, headers=None, timeout=None):
+        if url.endswith("/api/auth/login") or (headers or {}).get("Authorization") == "stale":
+            time.sleep(0.05)
+        return orig(method, url, json=json, headers=headers, timeout=timeout)
+
+    s.request = slow
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        rs = list(ex.map(lambda q: c.search("/音乐", q), ["周杰伦"] * 6))
+    assert s.logins == 2 and all(len(r) == 1 for r in rs)
+
+
 def test_client_error_kinds(client_for):
     c, s = client_for(pw="pw")
     c.password = "bad"

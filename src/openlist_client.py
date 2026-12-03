@@ -6,10 +6,12 @@
   POST /api/fs/get       {path}                                  → data.{name,size,raw_url}
   POST /api/fs/list      {path, page, per_page}                  → data.content
 搜索依赖 OpenList 里建好的搜索索引（设置 → 索引）；没建索引时接口会报错，这里翻译成可读提示。
+search 支持多线程并发调用（登录/换 token 有锁，只会发生一次）；OpenListAdapter.find 用它并行搜繁简变体。
 """
 
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -38,6 +40,7 @@ class OpenListClient:
         self.timeout = timeout
         self.session = session or requests.Session()
         self._token = ""
+        self._login_lock = threading.Lock()    # 并发搜索时登录/换 token 只发生一次
 
     # ------------------------------------------------------------ 基础
     def _login(self) -> None:
@@ -66,10 +69,15 @@ class OpenListClient:
 
     def _call(self, path: str, body: dict, timeout: Optional[float] = None) -> Dict[str, Any]:
         if not self._token:
-            self._login()
+            with self._login_lock:
+                if not self._token:            # 双检：等锁期间别的线程可能已登录
+                    self._login()
+        used = self._token
         d = self._raw("POST", path, body, timeout=timeout)
-        if d.get("code") == 401 or d["_http"] == 401:        # token 过期：重新登录一次
-            self._login()
+        if d.get("code") == 401 or d["_http"] == 401:        # token 过期：重新登录一次（别的线程可能已换好）
+            with self._login_lock:
+                if self._token == used:
+                    self._login()
             d = self._raw("POST", path, body, timeout=timeout)
         code = d.get("code")
         if code != 200:
